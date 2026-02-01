@@ -1,356 +1,140 @@
 """
 Spatio-Temporal Transformer implementation
-from paper : https://arxiv.org/abs/2001.02908
-adapted from official tensorflow implementation : https://github.com/xumingxingsjtu/STTN
+from paper : https://arxiv.org/abs/2001.0290
+
+modified to take video tensor as input rather than graph based as done in paper
+
 
 """
-from genie.model.cross_attention import CrossAttention
-from genie.model.model_utils import LayerNorm4D , PositionalEmbedding
-
 import torch
-import torch.nn as nn 
+import torch.nn as nn
 
+from einops.layers.torch import Rearrange
 
-class TransformerBlock(nn.Module):
+from genie.model.attention import SpatialAttention , TemporalAttention
+
+from genie.utils import default , exists
+
+class FeedForwardBlock(nn.Module):
 
   def __init__(
-      self,
-      hidden_dim : int,
-      num_heads : int,
-      intermediate_dim : int,
-      hidden_dropout : float = 0.1,
-      attention_dropout : float = 0.1,
-      dtype : torch.dtype = torch.float16
+    self,
+    input_dim : int,
+    hidden_dim : int,
+    output_dim : int | None = None,
+    activation_function : nn.Module = nn.GELU,
+    dtype : torch.dtype = torch.float16
   ):
+
     
     super().__init__()
 
-    #attention part
-    self.attention = CrossAttention(
-        embed_dim=hidden_dim,
-        cross_dim=hidden_dim,
-        n_heads=num_heads,
-        qknorm=True,
-        dtype=dtype,
-    )
-    self.attn_dropout = nn.Dropout(attention_dropout)
-    self.attn_layernorm = nn.LayerNorm(hidden_dim , eps=1e-6 ,dtype=dtype)
-
-    self.intermediate_ffn = nn.Linear(hidden_dim , intermediate_dim , dtype=dtype)
-    self.output_ffn = nn.Linear(intermediate_dim , hidden_dim , dtype=dtype)
-    self.ffn_dropout = nn.Dropout(hidden_dropout)
-    self.ffn_layernorm = nn.LayerNorm(hidden_dim , eps=1e-6 ,dtype=dtype)
+    output_dim = default(output_dim , input_dim)
     
+    self.linear_1 = nn.Linear(input_dim , hidden_dim , bias=False , dtype=dtype)
+    self.linear_2 = nn.Linear(input_dim , hidden_dim , bias=False , dtype=dtype)
+    self.linear_3 = nn.Linear(hidden_dim , output_dim , bias=False , dtype=dtype)
+    
+    self.act_fn = activation_function
 
   def forward(self , x : torch.Tensor):
-    
-    #attention block
-    residual = x
-    x = self.attention(x , x)
-    x = self.attn_dropout(x)
-    x = self.attn_layernorm(x + residual)
 
-    #ffn block
-    residual = x
-    x = nn.functional.relu(self.intermediate_ffn(x))
-    x = self.output_ffn(x)
-    x = self.ffn_dropout(x)
-    x = self.ffn_layernorm(x + residual)
+    out = self.act_fn(self.linear_1(x))
+    out = self.linear_3(self.linear_2(x) + out)
 
-    return x
-
-class SpatialTransformer(nn.Module):
-
-  def __init__(
-      self,
-      kernel_size : int,
-      in_channel : int,
-      out_channel : int,
-      num_routes : int,
-      hidden_dim : int,
-      num_heads : int,
-      intermediate_dim : int,
-      dropout : float = 0.1,
-      dtype : torch.dtype = torch.float16
-  ):
-    
-    super().__init__()
-
-
-    self.out_channel = out_channel
-    self.num_routes = num_routes
-    self.kernel_size = kernel_size
-
-    self.input_projection = None
-    if(in_channel != out_channel):
-      self.input_projection = nn.Conv2d(
-        in_channels=in_channel,
-        out_channels=out_channel,
-        kernel_size=1,
-        dtype=dtype
-      )
-
-    self.graph_weight = nn.Parameter(torch.empty(kernel_size * in_channel , out_channel , dtype=dtype))
-    self.graph_bias = nn.Parameter(torch.zeros(out_channel , dtype=dtype))
-
-    self.transformer_block = TransformerBlock(
-      hidden_dim=out_channel,
-      num_heads=num_heads,
-      intermediate_dim=intermediate_dim,
-      hidden_dropout=dropout,
-      attention_dropout=dropout,
-      dtype=torch.float16
-    )
-
-    nn.init.xavier_uniform_(self.graph_weight)
-
-    self.dtype = dtype
-
-
-  def _gconv(
-      self,
-      x : torch.Tensor, # [bs , num_routes , in_channel]
-      graph_kernel : torch.Tensor # [num_routes , kernel_size * num_routes]
-  ):
-    
-    bs , n , c_in = x.shape
-
-    #x -> [bs * c_in , num_routes]
-    x_temp = x.permute(0 , 2 , 1).reshape(-1 , n)
-    
-
-    # x_mul = x_temp @ kernel -> [bs * c_in , kernel_size * num_routes]
-    x_mul = torch.matmul(x_temp , graph_kernel)
-
-    # reshape to [bs , c_in , ks ,n_routes]
-    x_mul = x_mul.view(bs , c_in , self.kernel_size , n)
-
-    # x_kernel -> [bs , n_routes , c_in , ks] -> [bs * n_routes , c_in * ks]
-    x_ker = x_mul.permute(0 , 3 , 1 , 2).reshape(-1 , c_in * self.kernel_size)
-
-    x_gconv = torch.matmul(x_ker , self.graph_weight) + self.graph_bias
-    x_gconv = x_gconv.view(bs , n , -1)
-
-    return x_gconv
+    return out
   
 
-  def forward(
-      self,
-      x : torch.Tensor ,
-      graph_kernel : torch.Tensor
-  ):
-    """
-    Args:
-        x (torch.Tensor): shape -> [bs , time_step , n_route , in_channel]
-        graph_kernel (torch.Tensor): shape -> [bs , time_step , n_route , out_channel]
-    """
 
-    B , T , n , C = x.shape
-    
-    if(x.dtype != self.dtype):
-      x = x.to(self.dtype)
-    
-
-    if self.input_projection is not None:
-      x_input = self.input_projection(x.permute(0 , 3 , 1 , 2)).permute(0 , 2 , 3 , 1) # [bs , time_step , n_route , out_channel]
-
-    else:
-      x_input = x
-
-    x_flat = x.reshape(-1 , n , C)
-
-    x_gconv = self._gconv(x_flat , graph_kernel)
-    x_gconv = x_gconv.view(B , T , n , self.out_channel)
-
-    x_trans = x_input.reshape(-1 , n , self.out_channel)
-    x_trans = self.transformer_block(x_trans).view(B , T , n , self.out_channel)
-
-    output = nn.functional.relu(x_trans + x_input + 0.1 * x_gconv)
-
-    return output
-
-
-class TemporalTransformer(nn.Module):
+class SpaceTimeAttention(nn.Module):
 
   def __init__(
-      self,
-      in_channel : int,
-      out_channel : int,
-      num_routes : int,
-      hidden_dim : int,
-      num_heads : int,
-      intermediate_dim : int,
-      hidden_dropout : float = 0.1,
-      attention_dropout : float = 0.1,
-      dtype : torch.dtype = torch.float16
+    self,
+    num_heads : int,
+    head_dim : int,
+    input_dim : int,
+    output_dim : int | None = None,
+    transpose : bool = False,
+    dtype : torch.dtype = torch.float16
   ):
     
     super().__init__()
 
-    self.out_channel = out_channel
-    self.num_routes = num_routes
 
-    self.input_projection = None
-    if(in_channel != out_channel):
-      self.input_projection = nn.Conv2d(
-        in_channels=in_channel,
-        out_channels=out_channel,
-        kernel_size=1,
-        dtype=dtype
-      )
-
-    self.transformer_block = TransformerBlock(
-      hidden_dim=out_channel,
+    self.spatial_attention = SpatialAttention(
+      input_dim=input_dim,
       num_heads=num_heads,
-      intermediate_dim=intermediate_dim,
-      hidden_dropout=hidden_dropout,
-      attention_dropout=attention_dropout,
+      head_dim=head_dim,
+      output_dim=output_dim,
+      transpose=transpose,
       dtype=dtype
     )
 
-    self.dtype = dtype
-  
-  def forward(
-      self,
-      x : torch.Tensor
-  ):
-    """
-    Args:
-        x (torch.Tensor): shape -> [bs , time_step , n_route , hidden_dim]
-    """
-
-    B , T , N , C = x.shape
-
-    
-    if(x.dtype != self.dtype):
-      x = x.to(self.dtype)
-
-    if self.input_projection is not None:
-      x_input = self.input_projection(x.permute(0 , 3 , 1 , 2)).permute(0 , 2 , 3 , 1) # [bs , time_step , n_route , out_channel]
-
-    elif C < self.out_channel:
-      x_input = nn.functional.pad(x, (0, self.out_channel - C)) 
-    
-    else:
-      x_input = x
-
-
-
-    # x_trans = x.permute(0 , 2 , 1 , 3).reshape(-1 , T , C) # [bs * n_route , time_step , hidden_dim]
-    x_trans = x_input.permute(0 , 2 , 1 , 3).reshape(-1 , T , self.out_channel) # [bs * n_route , time_step , out_channel]
-    x_trans = self.transformer_block(x_trans).view(B , N , T , self.out_channel).permute(0 , 2 , 1 , 3)
-    output = nn.functional.relu(x_trans + x_input)
-    return output
-  
-
-
-
-class SpatioTemporalTransformerBlock(nn.Module):
-
-  def __init__(
-      self,
-      kernel_size : int,
-      in_channel : int,
-      out_channel : int,
-      num_routes : int,
-      n_hist : int, #historical time steps
-      spatial_hidden_dim : int,
-      spatial_num_heads : int,
-      spatial_intermediate_dim : int,
-      temporal_hidden_dim : int,
-      temporal_num_heads : int,
-      temporal_intermediate_dim : int,
-      dropout : float = 0.1,
-  ):
-    
-    super().__init__()
-
-    self.num_routes = num_routes
-    self.n_hist = n_hist
-
-    self.spatial_pos_embed = PositionalEmbedding(
-      seq_len=num_routes,
-      embed_dim=in_channel,
-      dropout=dropout
+    self.temporal_attention = TemporalAttention(
+      num_heads=num_heads,
+      head_dim=head_dim,
+      input_dim=input_dim,
+      output_dim=output_dim,
+      transpose=transpose,
+      dtype=dtype
     )
 
-    self.spatial_temporal_pos_embed = PositionalEmbedding(
-      seq_len=n_hist,
-      embed_dim=in_channel + num_routes,
-      dropout=dropout
+
+    self.ffn_block = FeedForwardBlock(
+      input_dim=input_dim,
+      hidden_dim= input_dim * 3,
+      output_dim=output_dim,
+      dtype=dtype
     )
 
-    self.temp_pos_embed = PositionalEmbedding(
-      seq_len=n_hist,
-      embed_dim=out_channel,
-      dropout=dropout
+    pattern = 'b c t h w' if transpose else 'b t h w c'
+
+    self.ffn = nn.Sequential(
+      Rearrange(f'{pattern} -> b c t h w')
+      self.ffn_block,
+      Rearrange(f'b c t h w -> {pattern}')  
     )
 
-    self.spatial_transformer = SpatialTransformer(
-      kernel_size=kernel_size,
-      in_channel=in_channel + n_hist + num_routes,
-      out_channel=out_channel,
-      num_routes=num_routes,
-      hidden_dim=spatial_hidden_dim,
-      num_heads=spatial_num_heads,
-      intermediate_dim=spatial_intermediate_dim,
-      dropout=dropout
-    )
+    self.in_channel = input_dim
+    self.out_channel = num_heads * head_dim
 
-    self.temporal_transformer = TemporalTransformer(
-      in_channel=out_channel + n_hist,
-      out_channel=out_channel,
-      num_routes=num_routes,
-      hidden_dim=temporal_hidden_dim,
-      num_heads=temporal_num_heads,
-      intermediate_dim=temporal_intermediate_dim,
-      hidden_dropout=dropout,
-      attention_dropout=dropout,
-      dtype=torch.float16
-    )
+    space_hidden_dim = head_dim * num_heads
+    time_hidden_dim = head_dim * num_heads
 
-    self.layer_norm = LayerNorm4D(num_features=out_channel)
-  
+    self.space_skip = nn.Conv3d(input_dim , space_hidden_dim , 1) 
+    self.ffn_skip = nn.Conv3d(time_hidden_dim , output_dim , 1) if exists(output_dim) and time_hidden_dim != output_dim else nn.Identity()
 
   def forward(
-      self,
-      x : torch.Tensor ,
-      graph_kernel : torch.Tensor
+    self,
+    video : torch.Tensor,
+    condition : torch.Tensor| tuple[torch.Tensor , torch.Tensor] | None = None,
+    casual : bool = False
   ):
-    """
-    Args:
-        x (torch.Tensor): shape -> [bs , time_step , n_route , in_channel]
-        graph_kernel (torch.Tensor): shape -> [bs , time_step , n_route , out_channel]
-    """
-    B , T , N , C = x.shape
-
-
-    #spatial pos embed
-    # x_flat -> [bs * time_step , n_route , in_channel]
-    x_flat = x.reshape(-1 , N , C)
     
-    #attention across n_routes
-    # x_flat -> [bs * time_step , n_route , in_channel + n_route]
-    x = self.spatial_pos_embed(x_flat).view(B , T , N , -1)
+    if not isinstance(condition , tuple):
+      condition = (condition , condition)
 
-    #temp pos embed
-    x = x.permute(0 , 2 , 1 , 3).reshape(-1 , T , x.size(-1)) # [bs * n_route , time_step , in_channel + n_route]
+    space_condition , time_condition = condition
 
-    #attention across time steps
-    x = self.spatial_temporal_pos_embed(x) # [bs * n_route , time_step , in_channel + n_route + n_hist]
+    video = self.spatial_attention(
+      video,
+      condition=space_condition,
+      casual=casual
+    ) + self.space_skip(video)
 
-    x = x.view(B , N , T , -1).permute(0 , 2 , 1 , 3) # [bs , time_step , n_route , in_channel + n_route + n_hist]
-    #spatial trasnformer
-    x_spatial = self.spatial_transformer(x , graph_kernel)
-    #x_spatial -> [bs , time_step , n_route , out_channel]
+    video = self.temporal_attention(
+      video,
+      condition=condition,
+      casual=casual
+    ) + video
+
+    video = self.ffn(video) + self.ffn_skip(video)
+
+    return video
+  
+  
+
     
-    #temp pos embed
-    x_spatial = x_spatial.permute(0 , 2 , 1 , 3).reshape(-1 , T , x_spatial.size(-1)) # [bs * n_route , time_step , out_channel]
-    x_spatial = self.temp_pos_embed(x_spatial)
-    x_spatial = x_spatial.view(B , N , T , -1).permute(0 , 2 , 1 , 3) # [bs , time_step , n_route , out_channel + n_hist]
 
-    x_o = self.temporal_transformer(x_spatial)
 
-    x_ln = self.layer_norm(x_o)
 
-    return x_ln
