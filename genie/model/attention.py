@@ -115,5 +115,61 @@ class SpatialAttention(nn.Module):
     return rearrange(out , f'b ... h w c -> {pattern}')
   
 
+class TemporalAttention(nn.Module):
+
+  def __init__(
+    self,
+    num_heads : int,
+    head_dim : int,
+    input_dim : int,
+    output_dim : int | None = None,
+    transpose : bool = False,
+    dtype : torch.dtype = torch.float16
+  ):
+    
+    super().__init__()
+
+    output_dim = default(output_dim , input_dim)
+
+    self.attention = Attention(
+      input_dim=input_dim,
+      num_heads=num_heads,
+      head_dim=head_dim,
+      dtype=dtype
+    )
+
+    self.embedding = MultiRotatoryEmbedding(
+      dim=input_dim,
+      kind="1d",
+    )
+
+    self.transpose = transpose
+
+
+  def forward(
+    self,
+    video : torch.Tensor,
+    condition : torch.Tensor | None = None,
+    causal : bool = False
+  ):
+    
+    pattern = 'b c t h w' if self.transpose else ' b t h w c'
+    #attn over time
+    video_tensor = rearrange(video , f'{pattern} -> b h w t c')
+
+    b , h , w , *_ = video_tensor.shape
+
+    video_tensor , ps = pack([video_tensor] , '* t c')
+
+    condition = repeat(condition , 'b t c -> (b h w) t c' , h=h , w=w) if exists(condition) else None
+
+    attention_out = self.attention(video_tensor , key=condition , casual=causal)
+
+    out = unpack(attention_out , ps , '* t c')[0]
+
+    return rearrange(out , f'b h w t c -> {pattern}')
+  
+
+    
 
   
