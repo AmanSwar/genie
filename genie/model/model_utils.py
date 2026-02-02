@@ -64,6 +64,50 @@ def build_spatial_only_pe(frame_size, patch_size, embed_dim, device='cpu', dtype
     return pe_spatial  # [1, P, E]
 
 
+class PatchEmbedding(nn.Module):
+
+  def __init__(
+    self,
+    frame_size : tuple[int , int] = (128,128),
+    patch_size : int = 8,
+    embed_dim : int = 128,
+    
+  ):
+
+    super().__init__()
+
+    self.frame_size = frame_size
+    self.patch_size = patch_size
+    self.embed_dim = embed_dim
+    
+    H , W = frame_size
+    self.Hp , self.Wp = H // patch_size , W // patch_size
+
+    self.num_patches = self.Hp * self.Wp
+
+    base_split = (embed_dim // 3) & ~1
+    remaining_dim = embed_dim - base_split
+    self.spatial_x_dim = (remaining_dim // 2) & ~1
+    self.spatial_y_dim = remaining_dim - self.spatial_x_dim
+    self.temporal_dim = base_split
+
+    pe_spatial = build_spatial_only_pe(self.frame_size, self.patch_size, self.embed_dim, device='cpu', dtype=torch.float32)  # [1,P,E]
+    self.register_buffer("pos_spatial", pe_spatial, persistent=False)
+
+
+    self.proj = nn.Conv2d(3 * self.patch_size * self.patch_size, self.embed_dim, 1) 
+
+  def forward(self, frames):
+        B, T, C, H, W = frames.shape
+        # go from frames to patches
+        x = rearrange(frames, 'b t c (hp p1) (wp p2) -> (b t) (c p1 p2) hp wp', p1=self.patch_size, p2=self.patch_size) # [(B*T), 3*p*p, Hp, Wp]
+        x = self.proj(x) # [(B*T), E, Hp, Wp]
+        x = rearrange(x, '(b t) e hp wp -> b t (hp wp) e', b=B, t=T) # [B, T, P, E]
+        # add 2d spatial pos encoding (first 2/3 of embed dim)
+        x = x + self.pos_spatial.to(dtype=x.dtype, device=x.device) # [B, T, P, E]
+        return x
+
+
 class LayerNorm4D(nn.Module):
 
   def __init__(
